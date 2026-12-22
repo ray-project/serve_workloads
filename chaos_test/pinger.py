@@ -1,19 +1,12 @@
-import time
 import logging
 from pathlib import Path
 from pydantic import BaseModel
 from typing import Dict, List
 
+from anyscale.service.models import ServiceState
 from ray.serve import Application
-from anyscale.sdk.anyscale_client.sdk import AnyscaleSDK
-from anyscale.sdk.anyscale_client.models import (
-    ApplyServiceModel,
-    ServiceEventCurrentState,
-    ServiceModel,
-)
 
 from chaos_test.constants import (
-    ACTIVE_SERVICE_STATUSES,
     NODE_KILLER_KEY,
     KillOptions,
 )
@@ -24,7 +17,15 @@ from chaos_test.pinger_deployments import (
     ReceiverHelmsman,
 )
 
-from utilities.anyscale_sdk_utils import create_anyscale_sdk, get_service_model
+from utilities.anyscale_sdk_utils import (
+    build_service_config,
+    check_anyscale_credentials,
+    deploy_service,
+    get_service_status,
+    list_active_services,
+    terminate_service,
+    wait_for_service_state,
+)
 from utilities.deployment_utils import get_receiver_serve_config
 
 
@@ -35,11 +36,14 @@ class PingerArgs(BaseModel):
     """The arguments needed to build a Pinger application.
     
     receiver_service_name: The name of the Receiver service.
-    receiver_build_id: The build ID of the Receiver service.
-    receiver_compute_config_id: The compute config ID of the Receiver service.
+    receiver_image_uri: The container image of the Receiver service, e.g.
+        "anyscale/image/services-pinger:12".
+    receiver_compute_config: The name of the Receiver service's compute
+        config, optionally with a version, e.g. "receiver-compute:1".
     receiver_gcs_external_storage_config: The GCS FT config for the Receiver.
     pinger_service_name: The name of the Pinger service.
-    project_id: The ID of the project that Pinger and Receiver should run in.
+    cloud: The name of the cloud that Pinger and Receiver run in.
+    project: The name of the project that Pinger and Receiver run in.
     receiver_qps: The QPS to send to the Receiver application.
     pinger_qps: The QPS to send to the Pinger application.
     kill_interval_s: The seconds between each request to kill a Receiver
@@ -50,11 +54,12 @@ class PingerArgs(BaseModel):
     """
 
     receiver_service_name: str
-    receiver_build_id: str
-    receiver_compute_config_id: str
+    receiver_image_uri: str
+    receiver_compute_config: str
     receiver_gcs_external_storage_config: Dict
     pinger_service_name: str
-    project_id: str
+    cloud: str
+    project: str
     receiver_qps: int
     pinger_qps: int
     kill_interval_s: int
@@ -62,42 +67,13 @@ class PingerArgs(BaseModel):
     upgrade_types: List[str] = ["IN_PLACE", "ROLLOUT", "MAX_SURGE"]
 
 
-def wait_for_service_in_state(
-    sdk: AnyscaleSDK,
-    service_id: str,
-    expected_state: ServiceEventCurrentState,
-    timeout_s: int = 1200,
-):
-    wait_start, last_log_time = time.time(), time.time()
-    while time.time() - wait_start < timeout_s:
-        curr_state = sdk.get_service(service_id).result.current_state
-
-        if curr_state == expected_state:
-            break
-        elif time.time() - last_log_time >= 10:
-            # Log the current state every 10s.
-            logger.info(
-                "Waiting for Receiver to start running. Currently in state: "
-                f"{curr_state}."
-            )
-            last_log_time = time.time()
-        
-        time.sleep(0.5)
-    else:
-        raise TimeoutError(
-            f"Service did not enter {expected_state} after {timeout_s} seconds."
-        )
-    
-    logger.info(f"The Receiver service {service_id} has started running.")
-
-
 def start_receiver_service(
-    sdk: AnyscaleSDK,
     receiver_service_name: str,
-    receiver_build_id: str,
-    receiver_compute_config_id: str,
+    receiver_image_uri: str,
+    receiver_compute_config: str,
     receiver_gcs_external_storage_config: Dict,
-    project_id: str,
+    cloud: str,
+    project: str,
 ):
     """Starts the Receiver service.
 
@@ -105,56 +81,43 @@ def start_receiver_service(
 
     Args:
         receiver_service_name: The name of the Receiver service.
-        receiver_build_id: The build ID of the Receiver service.
-        receiver_compute_config_id: The compute config ID of the Receiver.
+        receiver_image_uri: The container image of the Receiver service.
+        receiver_compute_config: The compute config name of the Receiver.
         receiver_gcs_external_storage_config: The GCS FT config for the Receiver.
-        project_id: The project ID that the Receiver and Pinger services
-            should run in.
+        cloud: The cloud that the Receiver and Pinger services run in.
+        project: The project that the Receiver and Pinger services run in.
     """
-    
-    service_models: List[ServiceModel] = sdk.list_services(
-        name=receiver_service_name,
-        project_id=project_id,
-        state_filter=ACTIVE_SERVICE_STATUSES
-    ).results
 
-    if len(service_models) > 1:
+    active_receivers = list_active_services(receiver_service_name, cloud, project)
+
+    if len(active_receivers) > 1:
         raise RuntimeError(
-            f"Found {len(service_models)} services with name "
-            f"{receiver_service_name} in project {project_id}. "
+            f"Found {len(active_receivers)} services with name "
+            f"{receiver_service_name} in project {project}. "
             "Expected only 0 or 1."
         )
-    elif len(service_models) == 1:
+    elif len(active_receivers) == 1:
         logger.info("A Receiver service already exists. Terminating it.")
-        receiver_service_model: ServiceModel = service_models[0]
-        receiver_service_id = receiver_service_model.id
-        sdk.terminate_service(receiver_service_id)
-        wait_for_service_in_state(
-            sdk=sdk,
-            service_id=receiver_service_id,
-            expected_state=ServiceEventCurrentState.TERMINATED,
-            timeout_s=1200,
+        terminate_service(receiver_service_name, cloud, project)
+        wait_for_service_state(
+            receiver_service_name, cloud, project, ServiceState.TERMINATED
         )
 
     logger.info("Starting the Receiver service.")
-    service_config = ApplyServiceModel(
+    service_config = build_service_config(
         name=receiver_service_name,
-        project_id=project_id,
-        build_id=receiver_build_id,
-        compute_config_id=receiver_compute_config_id,
-        ray_serve_config=get_receiver_serve_config(str(Path(__file__).parent)),
-        ray_gcs_external_storage_config=receiver_gcs_external_storage_config,
+        serve_config=get_receiver_serve_config(str(Path(__file__).parent)),
+        image_uri=receiver_image_uri,
+        compute_config=receiver_compute_config,
+        gcs_external_storage_config=receiver_gcs_external_storage_config,
+        cloud=cloud,
+        project=project,
     )
-    receiver_service_model: ServiceModel = sdk.rollout_service(service_config).result
-    receiver_service_id = receiver_service_model.id
-    
+    deploy_service(service_config)
+
     # Wait for the Receiver service to start running.
-    wait_for_service_in_state(
-        sdk=sdk,
-        service_id=receiver_service_id,
-        expected_state=ServiceEventCurrentState.RUNNING,
-        timeout_s=1200,
-    )
+    wait_for_service_state(receiver_service_name, cloud, project, ServiceState.RUNNING)
+    logger.info(f"The Receiver service {receiver_service_name} has started running.")
 
 
 def app_builder(args: PingerArgs) -> Application:
@@ -163,28 +126,28 @@ def app_builder(args: PingerArgs) -> Application:
     Starts the Receiver application if it hasn't started already.
     """
 
-    sdk = create_anyscale_sdk()
+    check_anyscale_credentials()
 
     start_receiver_service(
-        sdk=sdk,
         receiver_service_name=args.receiver_service_name,
-        receiver_build_id=args.receiver_build_id,
-        receiver_compute_config_id=args.receiver_compute_config_id,
+        receiver_image_uri=args.receiver_image_uri,
+        receiver_compute_config=args.receiver_compute_config,
         receiver_gcs_external_storage_config=args.receiver_gcs_external_storage_config,
-        project_id=args.project_id,
+        cloud=args.cloud,
+        project=args.project,
     )
 
-    receiver_service_model = get_service_model(
-        sdk, args.receiver_service_name, args.project_id
+    receiver_status = get_service_status(
+        args.receiver_service_name, args.cloud, args.project
     )
-    receiver_url = receiver_service_model.base_url
-    receiver_bearer_token = receiver_service_model.auth_token
+    receiver_url = receiver_status.query_url
+    receiver_bearer_token = receiver_status.query_auth_token
 
-    pinger_service_model = get_service_model(
-        sdk, args.pinger_service_name, args.project_id
+    pinger_status = get_service_status(
+        args.pinger_service_name, args.cloud, args.project
     )
-    pinger_url = pinger_service_model.base_url
-    pinger_bearer_token = pinger_service_model.auth_token
+    pinger_url = pinger_status.query_url
+    pinger_bearer_token = pinger_status.query_auth_token
 
     receiver_pinger_config = {
         "url": receiver_url,
@@ -205,10 +168,11 @@ def app_builder(args: PingerArgs) -> Application:
     }
 
     helmsman_config = {
-        "project_id": args.project_id,
+        "cloud": args.cloud,
+        "project": args.project,
         "receiver_service_name": args.receiver_service_name,
-        "receiver_build_id": args.receiver_build_id,
-        "receiver_compute_config_id": args.receiver_compute_config_id,
+        "receiver_image_uri": args.receiver_image_uri,
+        "receiver_compute_config": args.receiver_compute_config,
         "receiver_gcs_external_storage_config": args.receiver_gcs_external_storage_config,
         "receiver_url": receiver_url,
         "receiver_bearer_token": receiver_bearer_token,

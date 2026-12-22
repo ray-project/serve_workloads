@@ -34,11 +34,12 @@ class ServiceStatus(str, Enum):
     ROLLINGBACK = "Rolling back"
 
 
-ACTIVE_SERVICE_STATUSES = [
+# anyscale.service.ServiceState values for a service that hasn't been
+# terminated. The legacy SDK's USER_ERROR_FAILURE has no equivalent there.
+ACTIVE_SERVICE_STATES = [
     "RUNNING",
     "UNHEALTHY",
     "SYSTEM_FAILURE",
-    "USER_ERROR_FAILURE",
     "STARTING",
     "UPDATING",
     "ROLLING_OUT",

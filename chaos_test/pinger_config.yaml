@@ -13,11 +13,12 @@ applications:
 
   args:
     receiver_service_name: YOUR_RECEIVER_SERVICE_NAME
-    receiver_build_id: YOUR_RECEIVER_BUILD_ID
-    receiver_compute_config_id: YOUR_RECEIVER_COMPUTE_CONFIG_ID
+    receiver_image_uri: YOUR_RECEIVER_IMAGE_URI  # e.g. anyscale/image/services-pinger:12
+    receiver_compute_config: YOUR_RECEIVER_COMPUTE_CONFIG_NAME  # e.g. receiver-compute:1
     receiver_gcs_external_storage_config: YOUR_RECEIVER_GCS_EXTERNAL_STORAGE_CONFIG
     pinger_service_name: YOUR_PINGER_SERVICE_NAME
-    project_id: YOUR_PROJECT_ID
+    cloud: YOUR_CLOUD_NAME
+    project: YOUR_PROJECT_NAME
     receiver_qps: YOUR_RECEIVER_QPS
     pinger_qps: YOUR_PINGER_QPS
     kill_interval_s: YOUR_KILL_INTERVAL_S
