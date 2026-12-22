@@ -20,19 +20,18 @@ from chaos_test.constants import (
     DISK_LEAKER_KEY,
     KillOptions,
 )
-from utilities.anyscale_sdk_utils import create_anyscale_sdk, get_service_model
+from utilities.anyscale_sdk_utils import (
+    build_service_config,
+    check_anyscale_credentials,
+    deploy_service,
+    get_service_status,
+)
 from utilities.metrics_utils import StringGauge
 from utilities.deployment_utils import BaseReconfigurableDeployment, get_receiver_serve_config
 
 from ray import serve
 from ray.util.metrics import Counter, Gauge
 from ray._common.utils import run_background_task
-
-from anyscale.sdk.anyscale_client.sdk import AnyscaleSDK
-from anyscale.sdk.anyscale_client.models import (
-    ApplyServiceModel,
-    ServiceModel,
-)
 
 
 logger = logging.getLogger("ray.serve")
@@ -590,10 +589,11 @@ class Reaper(BaseReconfigurableDeployment):
 
 
 RECEIVER_HELMSMAN_OPTIONS = {
-    "project_id": str,
+    "cloud": str,
+    "project": str,
     "receiver_service_name": str,
-    "receiver_build_id": str,
-    "receiver_compute_config_id": str,
+    "receiver_image_uri": str,
+    "receiver_compute_config": str,
     "receiver_gcs_external_storage_config": dict,
     "receiver_url": str,
     "receiver_bearer_token": str,
@@ -626,12 +626,13 @@ class ReceiverHelmsman(BaseReconfigurableDeployment):
         self.latest_receiver_status = None
         self.latest_receiver_upgrade_type = None
 
-        self.sdk: AnyscaleSDK = create_anyscale_sdk()
+        check_anyscale_credentials()
 
     def reconfigure(self, config: Dict):
         super().reconfigure(config)
         self._create_upgrade_type_iter()
-        self.receiver_service_id = self._get_receiver_service_id()
+        # Fail fast if the Receiver service can't be found.
+        self._get_receiver_status()
         self.stop()
         self.start()
 
@@ -758,17 +759,14 @@ class ReceiverHelmsman(BaseReconfigurableDeployment):
     def _create_upgrade_type_iter(self):
         self.upgrade_type_iter = itertools.cycle(self.upgrade_types)
     
-    def _get_receiver_service_id(self) -> str:
-        receiver_service_model: ServiceModel = get_service_model(
-            self.sdk, self.receiver_service_name, self.project_id
+    def _get_receiver_status(self):
+        return get_service_status(
+            self.receiver_service_name, self.cloud, self.project
         )
-        return receiver_service_model.id
 
     def _log_receiver_status(self):
         try:
-            receiver_status = self.sdk.get_service(
-                self.receiver_service_id
-            ).result.current_state
+            receiver_status = str(self._get_receiver_status().state)
             self.receiver_status_gauge.set(
                 tags={"class": "ReceiverHelmsman", "status": receiver_status}
             )
@@ -792,15 +790,14 @@ class ReceiverHelmsman(BaseReconfigurableDeployment):
                 max_surge_percent = random.choice([20, 50, 75])
                 upgrade_type = "ROLLOUT"
 
-            service_config = ApplyServiceModel(
+            service_config = build_service_config(
                 name=self.receiver_service_name,
-                project_id=self.project_id,
-                build_id=self.receiver_build_id,
-                compute_config_id=self.receiver_compute_config_id,
-                ray_serve_config=self.receiver_config_template,
-                ray_gcs_external_storage_config=self.receiver_gcs_external_storage_config,
-                rollout_strategy=upgrade_type,
-                max_surge_percent=max_surge_percent,
+                serve_config=self.receiver_config_template,
+                image_uri=self.receiver_image_uri,
+                compute_config=self.receiver_compute_config,
+                gcs_external_storage_config=self.receiver_gcs_external_storage_config,
+                cloud=self.cloud,
+                project=self.project,
             )
 
             logger.info(
@@ -811,7 +808,11 @@ class ReceiverHelmsman(BaseReconfigurableDeployment):
             self.upgrade_counter.inc()
 
             try:
-                self.sdk.rollout_service(service_config)
+                deploy_service(
+                    service_config,
+                    in_place=upgrade_type == "IN_PLACE",
+                    max_surge_percent=max_surge_percent,
+                )
                 logger.info(
                     f"{upgrade_type} upgrade request succeeded. New import "
                     f'path: "{self.next_receiver_import_path}".'
